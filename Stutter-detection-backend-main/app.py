@@ -41,14 +41,14 @@ def extract_audio(mp4_filepath, wav_filepath):
         return False
 
 
-def analyze_audio_thread(filepath, task_id, audio_bytes):
+def analyze_audio_thread(filepath, task_id, audio_bytes, language="english"):
     try:
         # This part remains the same
         #analysis_results = analyzer.analyze_audio_file(filepath)
         if not os.path.exists(filepath):
             raise RuntimeError("Audio file missing before analysis")
 
-        analysis_results = analyzer.analyze_audio_file(filepath)
+        analysis_results = analyzer.analyze_audio_file(filepath, language=language)
 
         if not analysis_results:
             raise RuntimeError("Analysis returned empty result")
@@ -118,6 +118,7 @@ def upload_audio(task_id):
 
     file = request.files["file"]
     filename = secure_filename(file.filename)
+    language = request.form.get("language", "english")
 
     os.makedirs("uploads", exist_ok=True)
     filepath = os.path.join("uploads", f"{task_id}_{filename}")
@@ -127,6 +128,7 @@ def upload_audio(task_id):
         {"task_id": task_id},
         {"$setOnInsert": {
             "status": "processing",
+            "language": language,
             "timestamp": datetime.now(timezone.utc).isoformat()
         }},
         upsert=True
@@ -156,7 +158,7 @@ def upload_audio(task_id):
     # 🔹 Start background analysis
     thread = threading.Thread(
         target=analyze_audio_thread,
-        args=(filepath, task_id, None)
+        args=(filepath, task_id, None, language)
     )
     thread.start()
 

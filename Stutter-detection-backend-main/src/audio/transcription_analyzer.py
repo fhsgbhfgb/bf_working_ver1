@@ -12,7 +12,8 @@ Features:
    - Reference text comparison
 """
 import os
-import replicate
+# import replicate
+import nemo.collections.asr as nemo_asr
 import soundfile as sf
 import tempfile 
 import numpy as np
@@ -34,6 +35,9 @@ import string
 import Levenshtein
 import librosa
 
+# Devanagari punctuation
+INDI_PUNCTUATION = string.punctuation + "।" + "॥"
+
 # Download required NLTK data
 try:
     nltk.download("punkt")
@@ -49,8 +53,12 @@ logger = logging.getLogger(__name__)
 
 load_dotenv()
 
-# Grandfather's passage for reference
-GRANDFATHERS_PASSAGE = """You wish to know about my grandfather. Well, he is nearly 93 years old, yet he still thinks as swiftly as ever. He dresses himself in an old black frock coat, usually several buttons missing. A long beard clings to his chin, giving those who observe him a pronounced feeling of the utmost respect. When he speaks, his voice is just a bit cracked and quivers a bit. Twice each day he plays skillfully and with zest upon a small organ. Except in the winter when the snow or ice prevents, he slowly takes a short walk in the open air each day. We have often urged him to walk more and smoke less, but he always answers, “Banana oil!”. Grandfather likes to be modern in his language."""
+# Reference passages for different languages
+REFERENCE_PASSAGES = {
+    "english": """You wish to know about my grandfather. Well, he is nearly 93 years old, yet he still thinks as swiftly as ever. He dresses himself in an old black frock coat, usually several buttons missing. A long beard clings to his chin, giving those who observe him a pronounced feeling of the utmost respect. When he speaks, his voice is just a bit cracked and quivers a bit. Twice each day he plays skillfully and with zest upon a small organ. Except in the winter when the snow or ice prevents, he slowly takes a short walk in the open air each day. We have often urged him to walk more and smoke less, but he always answers, “Banana oil!”. Grandfather likes to be modern in his language.""",
+    "hindi": """होली रंगों का त्योहार है। ह एकता तथा मित्रता का प्रतीक है। इस दिन चारों ओर रंग-रोग उल्लास तथा उमंग का वातावरण होता है यह फाल्गुन के महीने में आती है। होली के दिन साँति के समय होलिका दहन किया जाता है। लोग बुराई पर अच्छाई की विजय के प्रतीक के रूप में मनाया जाता है। अगले दिन रंग खेला जाता है। चारो और रंग, गुलाल दिखाई देता है। बच्चे रंगों से पिचकारी भड़काकर मारते हैं। प्रेम, एकता तथा सौहार्द है होली के प्राण हैं। हमें होली मनाते समय इन्ही आदर्शों को सामने रखना चाहिए।""",
+    "marathi": """सूर्य प्रत्येक सकाळी पूर्वेला उगतो। मला माझ्या मित्रांसोबत पार्कमध्ये खेळणे आवडते। माझी आई आमच्या कुटुंबासाठी स्वादिष्ट खाना बनवते। मांजर दिवसभर मऊ अंथरुणीवर झोपते। मी प्रत्येक दिवस शाळेत नवीन गोष्टी शिकायला जाते। बागेतील फूल सुंदरपणे फुलतात। माझे वडील मला माझ्या गृहपाठात मदत करतात। मी रात्री झोपण्यापूर्वी दूध पीतो। पक्षी सकाळी गोड गाणे गातात। मला मनोरंजक पुस्तके आणि कथा वाचायला आवडतात।"""
+}
 
 
 @dataclass
@@ -71,6 +79,8 @@ class TranscriptionResult:
 
 
 class TranscriptionAnalyzer:
+    _model_cache = {}
+
     def __init__(self, model_size: str = "small"):
         """
         Initialize with high-accuracy speech recognition.
@@ -79,10 +89,18 @@ class TranscriptionAnalyzer:
             model_size: Whisper model size (recommended: "large" for best accuracy)
         """
         try:
-            # Load Whisper model
-            # self.model = whisper.load_model(model_size)
-            # self.device = "cuda" if torch.cuda.is_available() else "cpu"
-            # self.model.to(self.device)
+            # Load Indic Conformer model
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+
+            model_name = "ai4bharat/indic-conformer-600m-multilingual"
+            if model_name not in TranscriptionAnalyzer._model_cache:
+                logger.info(f"Loading Indic Conformer model {model_name} on {self.device}...")
+                model = nemo_asr.models.ASRModel.from_pretrained(model_name)
+                model.to(self.device)
+                model.freeze()
+                TranscriptionAnalyzer._model_cache[model_name] = model
+
+            self.model = TranscriptionAnalyzer._model_cache[model_name]
 
             # Comprehensive filler and speech disfluency patterns
             self.speech_patterns = {
@@ -108,8 +126,11 @@ class TranscriptionAnalyzer:
             # Compile regex patterns
             self._compile_patterns()
 
-            # Prepare reference text
-            self.reference_words = word_tokenize(GRANDFATHERS_PASSAGE.lower())
+            # Prepare reference texts
+            self.reference_words_map = {
+                lang: word_tokenize(text.lower())
+                for lang, text in REFERENCE_PASSAGES.items()
+            }
 
             # logger.info(
             #     f"TranscriptionAnalyzer initialized with {model_size} model on {self.device}"
@@ -138,7 +159,7 @@ class TranscriptionAnalyzer:
                 )
 
     def analyze_audio(
-        self, audio_data: np.ndarray, sample_rate: int, output_dir: Path
+        self, audio_data: np.ndarray, sample_rate: int, output_dir: Path, language: str = "english"
     ) -> TranscriptionResult:
         """
         Perform complete audio analysis with enhanced accuracy.
@@ -147,6 +168,7 @@ class TranscriptionAnalyzer:
             audio_data: Audio signal
             sample_rate: Audio sample rate
             output_dir: Directory for output files
+            language: Language for transcription
 
         Returns:
             TranscriptionResult containing detailed analysis
@@ -155,7 +177,7 @@ class TranscriptionAnalyzer:
             output_dir.mkdir(parents=True, exist_ok=True)
 
             # Perform enhanced transcription
-            result = self.transcribe_with_enhanced_detection(audio_data, sample_rate)
+            result = self.transcribe_with_enhanced_detection(audio_data, sample_rate, language)
 
             # Save results in multiple formats
             # self.save_all_formats(result, output_dir)
@@ -217,44 +239,81 @@ class TranscriptionAnalyzer:
     #         logger.error(f"Error in enhanced transcription: {e}")
     #         raise
 
-    def transcribe_with_enhanced_detection(self, audio_data: np.ndarray, sample_rate: int) -> TranscriptionResult:
-        """Transcribe audio using Replicate's Whisper API and perform enhanced speech analysis."""
+    def transcribe_with_enhanced_detection(self, audio_data: np.ndarray, sample_rate: int, language: str = "english") -> TranscriptionResult:
+        """Transcribe audio using Indic Conformer and perform enhanced speech analysis."""
         try:
             # Save the audio to a temporary WAV file
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
                 sf.write(tmp_wav.name, audio_data, sample_rate)
                 audio_path = tmp_wav.name
 
-            # Call Replicate Whisper
-            output = replicate.run(
-                "openai/whisper:8099696689d249cf8b122d833c36ac3f75505c666a395ca40ef26f68e7d3d16e",
-                input={
-                    "audio": open(audio_path, "rb"),
-                    "language": "en",
-                    "task": "transcribe",
-                    "temperature": 0.0,
-                    "initial_prompt": "Transcribe the audio exactly as spoken. Do not correct grammar, fill in gaps, or interpret unclear words. Include all hesitations, partial words, repetitions, and fillers as they are heard."
-                }
-            )
+            # Map language names to Indic Conformer expectations if necessary
+            # For ai4bharat/indic-conformer-600m-multilingual, it usually doesn't need a tag
+            # but we can provide hints if the model supports it.
 
-            # Extract required fields
-            text = output.get("transcription", "")
-            segments = output.get("segments", [])
+            # Call Indic Conformer
+            # return_hypotheses=True allows getting timestamps for CTC models
+            with torch.no_grad():
+                hypotheses = self.model.transcribe([audio_path], return_hypotheses=True)
 
-            # Handle missing segments
-            if not segments:
-                # Fallback to naive segmentation if needed
-                segments = [{"text": text, "start": 0.0, "end": len(audio_data) / sample_rate}]
+            if isinstance(hypotheses, tuple):
+                hypotheses = hypotheses[0]
 
-            # Use your custom processing functions
-            word_timings = self._extract_enhanced_word_timings(segments)
+            hyp = hypotheses[0]
+            text = hyp.text
+
+            # Extract word timings if available (CTC models have 'offsets')
+            word_timings = []
+
+            # Regex for stutter detection (English + Devanagari)
+            stutter_regex = r"([a-z\u0900-\u097F])\1+"
+
+            if hasattr(hyp, 'words') and hyp.words:
+                # Some NeMo models might return words with timestamps
+                for word_info in hyp.words:
+                    word_timings.append({
+                        "word": word_info.word,
+                        "start": word_info.start_time,
+                        "end": word_info.end_time,
+                        "confidence": getattr(word_info, 'confidence', 1.0),
+                        "is_partial": "-" in word_info.word,
+                        "is_stutter": bool(re.search(stutter_regex, word_info.word.lower(), flags=re.UNICODE)),
+                    })
+            else:
+                # Fallback: distribute word timings based on character length
+                # This is more accurate than simple linear division for stutter detection
+                words = text.split()
+                duration = len(audio_data) / sample_rate
+                if words:
+                    total_chars = sum(len(w) for w in words)
+                    current_time = 0.0
+                    for i, w in enumerate(words):
+                        word_dur = (len(w) / total_chars) * duration
+                        word_timings.append({
+                            "word": w,
+                            "start": round(current_time, 3),
+                            "end": round(current_time + word_dur, 3),
+                            "confidence": 1.0,
+                            "is_partial": "-" in w,
+                            "is_stutter": bool(re.search(stutter_regex, w.lower(), flags=re.UNICODE)),
+                        })
+                        current_time += word_dur
+
+            # Create a single segment as NeMo doesn't provide segments by default
+            segments = [{
+                "id": 0,
+                "text": text,
+                "start": 0.0,
+                "end": len(audio_data) / sample_rate,
+                "words": word_timings
+            }]
             fillers = self._detect_fillers_with_context(word_timings)
             repetitions = self._enhanced_repetition_detection(word_timings)
-            pronunciation_errors = self._detect_pronunciation_errors(word_timings)
+            pronunciation_errors = self._detect_pronunciation_errors(word_timings, language=language)
             silences = self._detect_silences(audio_data, sample_rate, segments)
 
-            # Estimate confidence (may not be available — set to 1.0 or 0.0 as placeholder)
-            confidence = 1.0  # Placeholder, Replicate does not return confidence
+            # Estimate confidence
+            confidence = 1.0
 
             # Timing and metrics
             duration = segments[-1]["end"] if segments else 0
@@ -262,7 +321,8 @@ class TranscriptionAnalyzer:
             language_score = self._calculate_language_score(text)
 
             # Clean up
-            os.remove(audio_path)
+            if os.path.exists(audio_path):
+                os.remove(audio_path)
 
             return TranscriptionResult(
                 text=text,
@@ -279,7 +339,7 @@ class TranscriptionAnalyzer:
             )
 
         except Exception as e:
-            logger.error(f"Error in enhanced transcription using Replicate: {e}")
+            logger.error(f"Error in enhanced transcription using Indic Conformer: {e}")
             raise
 
     def _extract_enhanced_word_timings(self, segments: List[Dict]) -> List[Dict]:
@@ -380,7 +440,7 @@ class TranscriptionAnalyzer:
         # Process words in sequence
         i = 0
         while i < len(word_timings) - 1:
-            current_word = word_timings[i]["word"].lower().strip(string.punctuation)
+            current_word = word_timings[i]["word"].lower().strip(INDI_PUNCTUATION)
             if (
                 not current_word or len(current_word) < 2
             ):  # Skip empty or very short words
@@ -398,7 +458,7 @@ class TranscriptionAnalyzer:
             j = i + 1
 
             while j < len(word_timings):
-                next_word = word_timings[j]["word"].lower().strip(string.punctuation)
+                next_word = word_timings[j]["word"].lower().strip(INDI_PUNCTUATION)
                 if not next_word:
                     j += 1
                     continue
@@ -464,23 +524,26 @@ class TranscriptionAnalyzer:
 
         return False
 
-    def _detect_pronunciation_errors(self, word_timings: List[Dict]) -> List[Dict]:
+    def _detect_pronunciation_errors(self, word_timings: List[Dict], language: str = "english") -> List[Dict]:
         """Detect pronunciation errors and prolongations."""
         errors = []
 
         # Extract words from transcription
         transcribed_words = [
-            w["word"].lower().strip(string.punctuation)
+            w["word"].lower().strip(INDI_PUNCTUATION)
             for w in word_timings
             if w["word"].strip() and not self._is_filler(w["word"])
         ]
+
+        # Devanagari range: \u0900-\u097F
+        prolongation_regex = r"([a-z\u0900-\u097F])\1{2,}"
 
         # First pass: detect prolongations directly from word timings
         for i, word_info in enumerate(word_timings):
             word = word_info["word"].lower()
 
             # Check for prolonged sounds (repeated characters)
-            if re.search(r"([a-z])\1{2,}", word):  # e.g., "sssshort" or "mmmmom"
+            if re.search(prolongation_regex, word, flags=re.UNICODE):
                 errors.append(
                     {
                         "word": word,
@@ -510,7 +573,8 @@ class TranscriptionAnalyzer:
                     continue
 
         # Second pass: compare with reference text
-        alignment = self._align_texts(transcribed_words, self.reference_words)
+        reference_words = self.reference_words_map.get(language, self.reference_words_map["english"])
+        alignment = self._align_texts(transcribed_words, reference_words)
 
         for i, (trans_idx, ref_idx) in enumerate(alignment):
             if trans_idx is not None and ref_idx is not None:
@@ -554,7 +618,7 @@ class TranscriptionAnalyzer:
     def _find_word_timing_index(self, word: str, word_timings: List[Dict]) -> int:
         """Find the index of a word in word_timings."""
         for i, timing in enumerate(word_timings):
-            if timing["word"].lower().strip(string.punctuation) == word:
+            if timing["word"].lower().strip(INDI_PUNCTUATION) == word:
                 return i
         return 0  # Default to first word if not found
 

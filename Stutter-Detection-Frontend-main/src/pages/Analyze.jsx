@@ -457,6 +457,7 @@ export default function Analyze() {
       formData.append("file", file);
       formData.append("task_id", newTaskId);
       formData.append("user_id", currentUser?.id || "");
+      formData.append("language", language);
       formData.append("user_details", JSON.stringify(userDetails));
 
       const response = await fetch(`/api/upload_audio/${newTaskId}`, {
