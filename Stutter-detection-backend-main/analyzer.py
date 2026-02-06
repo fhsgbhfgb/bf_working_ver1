@@ -9,6 +9,8 @@ import inflect
 import base64
 from src.utils.audio_utils import load_audio, normalize_audio, apply_noise_reduction
 from src.audio.transcription_analyzer import TranscriptionAnalyzer, TranscriptionResult
+from src.audio.feature_extractor import FeatureExtractor
+from src.audio.stutter_detector import StutterDetector, StutterType
 from src.visualization.speech_visualizer import SpeechVisualizer
 
 # Setup logging
@@ -20,8 +22,12 @@ logger = logging.getLogger(__name__)
 # Initialize inflect engine for number conversion
 p = inflect.engine()
 
-# Grandfather's passage for reference
-GRANDFATHERS_PASSAGE = """You wish to know about my grandfather. Well, he is nearly 93 years old, yet he still thinks as swiftly as ever. He dresses himself in an old black frock coat, usually several buttons missing. A long beard clings to his chin, giving those who observe him a pronounced feeling of the utmost respect. When he speaks, his voice is just a bit cracked and quivers a bit. Twice each day he plays skillfully and with zest upon a small organ. Except in the winter when the snow or ice prevents, he slowly takes a short walk in the open air each day. We have often urged him to walk more and smoke less, but he always answers, “Banana oil!”. Grandfather likes to be modern in his language."""
+# Reference passages for different languages
+REFERENCE_PASSAGES = {
+    "english": """You wish to know about my grandfather. Well, he is nearly 93 years old, yet he still thinks as swiftly as ever. He dresses himself in an old black frock coat, usually several buttons missing. A long beard clings to his chin, giving those who observe him a pronounced feeling of the utmost respect. When he speaks, his voice is just a bit cracked and quivers a bit. Twice each day he plays skillfully and with zest upon a small organ. Except in the winter when the snow or ice prevents, he slowly takes a short walk in the open air each day. We have often urged him to walk more and smoke less, but he always answers, “Banana oil!”. Grandfather likes to be modern in his language.""",
+    "hindi": """होली रंगों का त्योहार है। ह एकता तथा मित्रता का प्रतीक है। इस दिन चारों ओर रंग-रोग उल्लास तथा उमंग का वातावरण होता है यह फाल्गुन के महीने में आती है। होली के दिन साँति के समय होलिका दहन किया जाता है। लोग बुराई पर अच्छाई की विजय के प्रतीक के रूप में मनाया जाता है। अगले दिन रंग खेला जाता है। चारो और रंग, गुलाल दिखाई देता है। बच्चे रंगों से पिचकारी भड़काकर मारते हैं। प्रेम, एकता तथा सौहार्द है होली के प्राण हैं। हमें होली मनाते समय इन्ही आदर्शों को सामने रखना चाहिए।""",
+    "marathi": """सूर्य प्रत्येक सकाळी पूर्वेला उगतो। मला माझ्या मित्रांसोबत पार्कमध्ये खेळणे आवडते। माझी आई आमच्या कुटुंबासाठी स्वादिष्ट खाना बनवते। मांजर दिवसभर मऊ अंथरुणीवर झोपते। मी प्रत्येक दिवस शाळेत नवीन गोष्टी शिकायला जाते। बागेतील फूल सुंदरपणे फुलतात। माझे वडील मला माझ्या गृहपाठात मदत करतात। मी रात्री झोपण्यापूर्वी दूध पीतो। पक्षी सकाळी गोड गाणे गातात। मला मनोरंजक पुस्तके आणि कथा वाचायला आवडतात।"""
+}
 
 
 class SpeechAnalyzer:
@@ -29,13 +35,15 @@ class SpeechAnalyzer:
         """Initialize all analysis components."""
         try:
             self.transcriber = TranscriptionAnalyzer(model_size="medium")
+            self.feature_extractor = FeatureExtractor()
+            self.stutter_detector = StutterDetector()
             self.visualizer = SpeechVisualizer()
             logger.info("Speech Analyzer initialized successfully")
         except Exception as e:
             logger.error(f"Error initializing Speech Analyzer: {e}")
             raise
 
-    def analyze_audio_file(self, file_path: str) -> dict:
+    def analyze_audio_file(self, file_path: str, language: str = "english") -> dict:
         """Perform full speech analysis and return the results."""
         try:
             # Create output directory
@@ -53,24 +61,33 @@ class SpeechAnalyzer:
             logger.info("Loading and preprocessing audio...")
             audio_data, sample_rate = self._load_and_preprocess_audio(file_path)
 
+            # Perform acoustic analysis
+            logger.info("Performing acoustic analysis...")
+            features = self.feature_extractor.extract_features(audio_data)
+            acoustic_events = self.stutter_detector.analyze_speech(features, audio_data, sample_rate)
+
             # Perform transcription and analysis
-            logger.info("Performing transcription and analysis...")
+            logger.info(f"Performing transcription and analysis for language: {language}...")
             result = self.transcriber.analyze_audio(
-                audio_data, sample_rate, transcripts_dir
+                audio_data, sample_rate, transcripts_dir, language=language
             )
 
+            # Merge acoustic and transcription results
+            logger.info("Merging analysis results...")
+            merged_events = self._merge_all_events(result, acoustic_events)
+
             # Compare with reference passage
-            logger.info("Comparing with reference passage...")
-            passage_comparison = self._compare_with_reference(result.text)
+            logger.info(f"Comparing with reference passage for {language}...")
+            passage_comparison = self._compare_with_reference(result.text, language=language)
 
             # Compute fluency score
             fluency_score, severity = self._calculate_fluency_score(
-                result, passage_comparison
+                result, passage_comparison, merged_events
             )
 
             # Generate visualizations
             logger.info("Generating visualizations...")
-            self._generate_visualizations(audio_data, result, viz_dir)
+            self._generate_visualizations(audio_data, result, merged_events, viz_dir)
 
             # Read the generated visualization and convert to base64
             visualization_base64 = None
@@ -82,26 +99,27 @@ class SpeechAnalyzer:
                 except Exception as e:
                     logger.warning(f"Could not read visualization file: {e}")
 
-            # Return results as a dictionary
+            # Return results as a dictionary matching Results.jsx expectations
             return {
                 "transcription": result.text,
-                "stutter_events": self._format_stutter_events(result),
+                "stuttering_events": self._format_merged_events(merged_events),
                 "fluency_score": fluency_score,
-                "num_repetitions": len(result.repetitions),
-                "num_fillers": len(result.fillers),
-                "num_prolongations": len(
-                    [
-                        e
-                        for e in result.pronunciation_errors
-                        if "prolongation" in e.get("event_type", "")
-                    ]
-                ),
-                "num_blocks": len(
-                    [s for s in result.silences if s.get("is_block", False)]
-                ),
-                "passage_comparison": passage_comparison,
+                "disfluency_types": self._calculate_disfluency_types(merged_events),
+                "duration": round(len(audio_data) / sample_rate, 2),
+                "analysis_details": {
+                    "totalWords": len(result.text.split()),
+                    "stutteredWords": len([e for e in merged_events if e['type'] != 'filler']),
+                    "speechRate": round(result.speech_rate, 2),
+                    "pauseDuration": round(sum(s['duration'] for s in result.silences), 2),
+                    "passage_comparison": passage_comparison
+                },
                 "severity": severity,
-                "visualization": visualization_base64,  # Changed from visualization_path
+                "visualization": visualization_base64,
+                # Keep old keys for backward compatibility if needed
+                "num_repetitions": len([e for e in merged_events if e['type'] == 'repetition']),
+                "num_fillers": len([e for e in merged_events if e['type'] == 'filler']),
+                "num_prolongations": len([e for e in merged_events if e['type'] == 'prolongation']),
+                "num_blocks": len([e for e in merged_events if e['type'] == 'block']),
             }
 
         except Exception as e:
@@ -115,34 +133,145 @@ class SpeechAnalyzer:
         audio_data = apply_noise_reduction(audio_data, sample_rate)
         return audio_data, sample_rate
 
-    def _generate_visualizations(self, audio_data: np.ndarray, result, viz_dir: Path):
+    def _generate_visualizations(self, audio_data: np.ndarray, result, merged_events, viz_dir: Path):
         """Generate visualizations for analysis."""
-        # Combine all events for visualization
-        all_events = (
-            result.repetitions
-            + result.fillers
-            + [e for e in result.pronunciation_errors if e.get("confidence", 0) > 0.4]
-            + [s for s in result.silences if s.get("is_block", False)]
-        )
+        # Format merged events for visualizer if necessary
+        visualizer_events = []
+        for event in merged_events:
+            visualizer_events.append({
+                "start": event["start"],
+                "end": event["end"],
+                "type": event["type"],
+                "text": event.get("text", event["type"]),
+                "confidence": event.get("confidence", 0.8)
+            })
 
         fig_wave = self.visualizer.create_analysis_dashboard(
             audio_data=audio_data,
             features=result.word_timings,
-            events=all_events,
+            events=visualizer_events,
             sample_rate=16000,
         )
         self.visualizer.save_visualization(fig_wave, viz_dir / "waveform_analysis.png")
 
-    def _compare_with_reference(self, transcription: str) -> dict:
+    def _merge_all_events(self, transcription_result: TranscriptionResult, acoustic_events: list) -> list:
+        """Merge events from transcription analysis and acoustic analysis."""
+        merged = []
+
+        # 1. Add transcription events
+        for rep in transcription_result.repetitions:
+            merged.append({
+                "type": "repetition",
+                "start": rep["start"],
+                "end": rep["end"],
+                "text": rep.get("word", ""),
+                "source": "text",
+                "confidence": rep.get("confidence", 0.9)
+            })
+
+        for filler in transcription_result.fillers:
+            merged.append({
+                "type": "filler",
+                "start": filler["start"],
+                "end": filler["end"],
+                "text": filler.get("word", ""),
+                "source": "text",
+                "confidence": filler.get("confidence", 0.8)
+            })
+
+        for error in transcription_result.pronunciation_errors:
+            if "prolongation" in error.get("event_type", ""):
+                merged.append({
+                    "type": "prolongation",
+                    "start": error["start"],
+                    "end": error["end"],
+                    "text": error.get("word", ""),
+                    "source": "text",
+                    "confidence": error.get("confidence", 0.7)
+                })
+
+        for silence in transcription_result.silences:
+            if silence.get("is_block", False):
+                merged.append({
+                    "type": "block",
+                    "start": silence["start"],
+                    "end": silence["end"],
+                    "source": "text",
+                    "confidence": silence.get("confidence", 0.7)
+                })
+
+        # 2. Add acoustic events, avoiding duplicates
+        for ae in acoustic_events:
+            ae_type = ae.stutter_type.value
+            # Map acoustic types if needed (they already match mostly)
+
+            # Check for overlap with existing merged events
+            is_duplicate = False
+            for me in merged:
+                if me["type"] == ae_type:
+                    # Check overlap
+                    overlap = min(me["end"], ae.end_time) - max(me["start"], ae.start_time)
+                    if overlap > 0:
+                        is_duplicate = True
+                        # Update confidence or duration if acoustic is more certain
+                        me["confidence"] = max(me["confidence"], ae.confidence)
+                        break
+
+            if not is_duplicate:
+                merged.append({
+                    "type": ae_type,
+                    "start": ae.start_time,
+                    "end": ae.end_time,
+                    "text": ae.text,
+                    "source": "acoustic",
+                    "confidence": ae.confidence,
+                    "severity": ae.severity
+                })
+
+        merged.sort(key=lambda x: x["start"])
+        return merged
+
+    def _format_merged_events(self, merged_events: list) -> list:
+        """Format merged events for the frontend."""
+        formatted = []
+        for event in merged_events:
+            duration = event["end"] - event["start"]
+            severity_val = event.get("severity", 0.5)
+            severity_label = "Mild"
+            if severity_val > 0.7: severity_label = "Severe"
+            elif severity_val > 0.4: severity_label = "Moderate"
+
+            formatted.append({
+                "time": f"{int(event['start'] // 60)}:{int(event['start'] % 60):02d}",
+                "start": round(event["start"], 2),
+                "end": round(event["end"], 2),
+                "duration": round(duration, 2),
+                "type": event["type"].capitalize(),
+                "text": event.get("text", ""),
+                "severity": severity_label,
+                "confidence": round(event["confidence"], 2)
+            })
+        return formatted
+
+    def _calculate_disfluency_types(self, merged_events: list) -> dict:
+        """Calculate counts for each disfluency type."""
+        counts = {}
+        for event in merged_events:
+            etype = event["type"].capitalize()
+            counts[etype] = counts.get(etype, 0) + 1
+        return counts
+
+    def _compare_with_reference(self, transcription: str, language: str = "english") -> dict:
         """
-        Compare transcription with the Grandfather's Passage to identify discrepancies.
+        Compare transcription with the reference passage to identify discrepancies.
 
         Returns:
             dict: Comparison metrics and identified discrepancies
         """
         # Normalize texts for comparison
-        transcription_norm = self._normalize_text_for_comparison(transcription)
-        reference_norm = self._normalize_text_for_comparison(GRANDFATHERS_PASSAGE)
+        transcription_norm = self._normalize_text_for_comparison(transcription, language)
+        ref_text = REFERENCE_PASSAGES.get(language, REFERENCE_PASSAGES["english"])
+        reference_norm = self._normalize_text_for_comparison(ref_text, language)
 
         reference_norm = " ".join(
             reference_norm.split()[: len(transcription_norm.split())]
@@ -161,13 +290,13 @@ class SpeechAnalyzer:
         return {
             "distance": distance,
             "spoken_word_count": len(transcription_norm.split()),
-            "reference_word_count": len(GRANDFATHERS_PASSAGE.split()),
+            "reference_word_count": len(ref_text.split()),
             "discrepancies": filtered_discrepancies,
             "discrepancy_count": len(filtered_discrepancies),
             "raw_discrepancy_count": len(discrepancies),
         }
 
-    def _normalize_text_for_comparison(self, text: str) -> str:
+    def _normalize_text_for_comparison(self, text: str, language: str = "english") -> str:
         """
         Normalize text for more accurate comparison.
 
@@ -181,26 +310,37 @@ class SpeechAnalyzer:
         text = text.lower()
 
         # Remove punctuation except hyphens (important for stutters)
-        text = re.sub(r"[^\w\s\-]", "", text)
+        # For non-English languages, we should be careful with \w
+        if language == "english":
+            text = re.sub(r"[^\w\s\-]", "", text)
+        else:
+            # Keep Unicode characters for Hindi/Marathi
+            text = re.sub(r"[^\w\s\-]", "", text, flags=re.UNICODE)
 
         # Standardize whitespace
         text = re.sub(r"\s+", " ", text).strip()
 
-        # Normalize numbers (convert digits to words)
-        words = []
-        for word in text.split():
-            if word.isdigit():
-                try:
-                    # Convert number to words (e.g., "93" to "ninety-three")
-                    word = p.number_to_words(word).replace(" and ", " ")
-                except:
-                    pass  # Keep original if conversion fails
-            words.append(word)
-
-        text = " ".join(words)
+        # Normalize numbers (convert digits to words) - mostly for English
+        if language == "english":
+            words = []
+            for word in text.split():
+                if word.isdigit():
+                    try:
+                        # Convert number to words (e.g., "93" to "ninety-three")
+                        word = p.number_to_words(word).replace(" and ", " ")
+                    except:
+                        pass  # Keep original if conversion fails
+                words.append(word)
+            text = " ".join(words)
 
         # Remove common filler words that don't affect meaning
         fillers = ["um", "uh", "er", "ah", "like", "you know"]
+        # Add common Hindi/Marathi fillers if needed
+        if language == "hindi":
+            fillers.extend(["मतलब", "वो", "क्या"])
+        elif language == "marathi":
+            fillers.extend(["म्हणजे", "ते", "काय"])
+
         for filler in fillers:
             text = re.sub(r"\b" + filler + r"\b", "", text)
 
@@ -658,27 +798,33 @@ class SpeechAnalyzer:
 
         return False
 
-    def _calculate_fluency_score(self, result, passage_comparison) -> tuple:
+    def _calculate_fluency_score(self, result, passage_comparison, merged_events=None) -> tuple:
         """
         Calculate stutter fluency score and severity with enhanced accuracy.
 
         Incorporates passage comparison results for more accurate scoring.
         """
         try:
+            # Use merged events if provided
+            if merged_events:
+                repetitions_count = len([e for e in merged_events if e['type'] == 'repetition'])
+                prolongations_count = len([e for e in merged_events if e['type'] == 'prolongation'])
+                blocks_count = len([e for e in merged_events if e['type'] == 'block'])
+                fillers_count = len([e for e in merged_events if e['type'] == 'filler'])
+            else:
+                repetitions_count = len(result.repetitions)
+                prolongations_count = len(
+                    [
+                        e
+                        for e in result.pronunciation_errors
+                        if "prolongation" in e.get("event_type", "")
+                    ]
+                )
+                blocks_count = len([s for s in result.silences if s.get("is_block", False)])
+                fillers_count = len(result.fillers)
+
             # Count total syllables (approximation)
             total_syllables = max(1, len(result.text.split()))  # Avoid division by zero
-
-            # Count all stutter events
-            repetitions_count = len(result.repetitions)
-            prolongations_count = len(
-                [
-                    e
-                    for e in result.pronunciation_errors
-                    if "prolongation" in e.get("event_type", "")
-                ]
-            )
-            blocks_count = len([s for s in result.silences if s.get("is_block", False)])
-            fillers_count = len(result.fillers)
 
             # Count discrepancies from reference passage
             discrepancy_count = passage_comparison["discrepancy_count"]
@@ -703,16 +849,19 @@ class SpeechAnalyzer:
             percent_ss = min(100, (weighted_stutters / total_syllables) * 100)
 
             # Extract durations for severity calculation
-            all_events = (
-                result.repetitions
-                + [
-                    e
-                    for e in result.pronunciation_errors
-                    if "prolongation" in e.get("event_type", "")
-                ]
-                + [s for s in result.silences if s.get("is_block", False)]
-                + result.fillers
-            )
+            if merged_events:
+                all_events = merged_events
+            else:
+                all_events = (
+                    result.repetitions
+                    + [
+                        e
+                        for e in result.pronunciation_errors
+                        if "prolongation" in e.get("event_type", "")
+                    ]
+                    + [s for s in result.silences if s.get("is_block", False)]
+                    + result.fillers
+                )
 
             # Find longest stutter duration
             longest_stutter = 0
@@ -831,70 +980,3 @@ class SpeechAnalyzer:
         else:
             return "Very Severe"
 
-    def _format_stutter_events(self, result) -> list:
-        """
-        Format all stutter events into a consistent structure for the API response.
-        """
-        formatted_events = []
-
-        # Process repetitions
-        for rep in result.repetitions:
-            formatted_events.append(
-                {
-                    "type": "repetition",
-                    "subtype": rep.get("repetition_type", "simple"),
-                    "start": rep.get("start", 0),
-                    "end": rep.get("end", 0),
-                    "duration": rep.get("end", 0) - rep.get("start", 0),
-                    "text": rep.get("word", ""),
-                    "count": rep.get("count", 1),
-                    "confidence": rep.get("confidence", 0.0),
-                }
-            )
-
-        # Process fillers
-        for filler in result.fillers:
-            formatted_events.append(
-                {
-                    "type": "filler",
-                    "subtype": filler.get("filler_type", "hesitation"),
-                    "start": filler.get("start", 0),
-                    "end": filler.get("end", 0),
-                    "duration": filler.get("end", 0) - filler.get("start", 0),
-                    "text": filler.get("word", ""),
-                    "confidence": filler.get("confidence", 0.0),
-                }
-            )
-
-        # Process pronunciation errors (prolongations)
-        for error in result.pronunciation_errors:
-            if "prolongation" in error.get("event_type", ""):
-                formatted_events.append(
-                    {
-                        "type": "prolongation",
-                        "subtype": "sound_prolongation",
-                        "start": error.get("start", 0),
-                        "end": error.get("end", 0),
-                        "duration": error.get("end", 0) - error.get("start", 0),
-                        "text": error.get("word", ""),
-                        "confidence": error.get("confidence", 0.0),
-                    }
-                )
-
-        # Process silences (blocks)
-        for silence in result.silences:
-            if silence.get("is_block", False):  # Only include blocks
-                formatted_events.append(
-                    {
-                        "type": "block",
-                        "subtype": "silence",
-                        "start": silence.get("start", 0),
-                        "end": silence.get("end", 0),
-                        "duration": silence.get("duration", 0),
-                        "confidence": silence.get(
-                            "confidence", 0.9
-                        ),  # High confidence for silence detection
-                    }
-                )
-
-        return formatted_events

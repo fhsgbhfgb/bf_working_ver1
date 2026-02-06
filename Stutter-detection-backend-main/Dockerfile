@@ -12,6 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     portaudio19-dev \
     libsndfile1-dev \
     build-essential \
+    wget \
+    git \
     && rm -rf /var/lib/apt/lists/*
 
 # Configure locales (important for UTF-8)
@@ -22,7 +24,10 @@ ENV LANGUAGE=en_US:en
 ENV LC_ALL=en_US.UTF-8
 
 # Upgrade pip to latest version
-RUN pip install --upgrade pip
+RUN pip install --upgrade pip setuptools wheel
+
+# Install Cython first as it's often needed for building other dependencies
+RUN pip install Cython
 
 # Copy requirements and install Python dependencies
 COPY requirements.txt .

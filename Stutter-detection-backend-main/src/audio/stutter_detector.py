@@ -85,13 +85,14 @@ class StutterDetector:
         self.prolongation_stability_threshold = 0.05  # Lower values mean more stable
 
         # Patterns for detecting prolonged sounds
+        # Supports English [a-z] and Devanagari [\u0900-\u097F]
         self.prolongation_patterns = [
-            r"([a-z])\1{2,}",  # Repeated letters (e.g., "sssshort")
-            r"([a-z]{1,2})-\1{1,2}(-\1{1,2})*",  # Repeated syllables (e.g., "sh-sh-short")
+            r"([a-z\u0900-\u097F])\1{2,}",  # Repeated letters (e.g., "sssshort")
+            r"([a-z\u0900-\u097F]{1,2})-\1{1,2}(-\1{1,2})*",  # Repeated syllables (e.g., "sh-sh-short")
         ]
 
         # Compile patterns
-        self.prolongation_regex = re.compile("|".join(self.prolongation_patterns))
+        self.prolongation_regex = re.compile("|".join(self.prolongation_patterns), re.UNICODE)
 
         logger.info("StutterDetector initialized with enhanced detection parameters")
 
